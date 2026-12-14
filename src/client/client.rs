@@ -11,15 +11,19 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use utf8_decode::Decoder;
 
+/// Prefix of client-scoped API keys, which authenticate as `Authorization: Bearer <key>`.
+const BEARER_KEY_PREFIX: &str = "vrfk_";
+
 /// Veryfi Rust Client to call Veryfi API.
 pub struct Client {
     /// Client id provided by Veryfi.
     pub client_id: String,
     /// Client secret provided by Veryfi.
     pub client_secret: String,
-    /// Username provided by Veryfi
+    /// Username provided by Veryfi. Not needed for client-scoped (`vrfk_`) keys; leave it empty.
     pub username: String,
-    /// Api key provided by Veryfi.
+    /// Api key provided by Veryfi. A client-scoped key (starting with `vrfk_`) is sent as
+    /// `Authorization: Bearer <key>`; any other key is sent as `Authorization: apikey <username>:<key>`.
     pub api_key: String,
     /// Base URL to Veryfi API.
     pub url: String,
@@ -30,6 +34,18 @@ pub struct Client {
 }
 
 impl Client {
+    /// Build the `Authorization` header value for the configured api key.
+    ///
+    /// Client-scoped keys (starting with `vrfk_`) use `Bearer <key>` and need no username;
+    /// any other key uses the legacy `apikey <username>:<key>` format.
+    fn authorization_header(&self) -> String {
+        if self.api_key.starts_with(BEARER_KEY_PREFIX) {
+            format!("Bearer {}", self.api_key)
+        } else {
+            format!("apikey {}:{}", self.username, self.api_key)
+        }
+    }
+
     fn get_url(&self) -> String {
         #[cfg(not(test))]
         return format!("{}{}/partner", self.url, self.api_version);
@@ -84,14 +100,11 @@ impl Client {
         let api_url = format!("{}{}", self.get_url(), endpoint_name);
         let request = Session::new()
             .request(http_verb, api_url)
-            .header("User-Agent", "Rust Veryfi-Rust/1.1.0")
+            .header("User-Agent", "Rust Veryfi-Rust/1.2.0")
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .header("Client-Id", self.client_id.clone())
-            .header(
-                "Authorization",
-                format!("apikey {}:{}", self.username, self.api_key),
-            )
+            .header("Authorization", self.authorization_header())
             .header("X-Veryfi-Request-Timestamp", time_stamp.to_string())
             .header("X-Veryfi-Request-Signature", signature)
             .json(request_arguments)
@@ -267,8 +280,8 @@ impl Client {
 mod tests {
     use crate::client::create_client;
     use mockito::mock;
-    use rand::{distributions::Alphanumeric, Rng};
     use mockito::Matcher;
+    use rand::{distributions::Alphanumeric, Rng};
     use serde_json::{from_str, json, Map, Value};
     use std::path::PathBuf;
 
@@ -434,7 +447,10 @@ mod tests {
             .with_body("{}")
             .expect(0)
             .create();
-        let without_thinking = mock("POST", "/documents/").with_body("{}").expect(1).create();
+        let without_thinking = mock("POST", "/documents/")
+            .with_body("{}")
+            .expect(1)
+            .create();
         thinking_client().process_document(file_path, Vec::new(), true, Map::new());
         with_thinking.assert();
         without_thinking.assert();
@@ -496,6 +512,68 @@ mod tests {
         let status = json_response.get("status").unwrap();
         assert!(status.is_string());
         assert_eq!(status.as_str().unwrap(), "ok");
+    }
+
+    fn client_with_key(username: &str, api_key: &str) -> crate::client::Client {
+        create_client(
+            CLIENT_ID.to_string(),
+            CLIENT_SECRET.to_string(),
+            username.to_string(),
+            api_key.to_string(),
+        )
+    }
+
+    #[test]
+    fn test_authorization_header_legacy_key() {
+        let client = client_with_key(USERNAME, API_KEY);
+        assert_eq!(client.authorization_header(), "apikey username:api_key");
+    }
+
+    #[test]
+    fn test_authorization_header_client_scoped_key() {
+        let client = client_with_key("", "vrfk_abc123");
+        assert_eq!(client.authorization_header(), "Bearer vrfk_abc123");
+        let client = client_with_key(USERNAME, "vrfk_abc123");
+        assert_eq!(client.authorization_header(), "Bearer vrfk_abc123");
+    }
+
+    #[test]
+    fn test_authorization_header_prefix_must_be_at_start() {
+        let client = client_with_key(USERNAME, "xvrfk_abc123");
+        assert_eq!(
+            client.authorization_header(),
+            "apikey username:xvrfk_abc123"
+        );
+        let client = client_with_key(USERNAME, "VRFK_abc123");
+        assert_eq!(client.authorization_header(), "apikey username:VRFK_abc123");
+    }
+
+    #[test]
+    fn test_request_sends_bearer_header_with_client_id_and_signature() {
+        let client = client_with_key("", "vrfk_abc123");
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .match_header("Client-Id", CLIENT_ID)
+            .match_header("X-Veryfi-Request-Signature", Matcher::Any)
+            .match_header("X-Veryfi-Request-Timestamp", Matcher::Any)
+            .with_body("{}")
+            .create();
+        client.get_documents();
+        mock.assert();
+    }
+
+    #[test]
+    fn test_request_sends_legacy_header_with_client_id_and_signature() {
+        let client = client_with_key(USERNAME, API_KEY);
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "apikey username:api_key")
+            .match_header("Client-Id", CLIENT_ID)
+            .match_header("X-Veryfi-Request-Signature", Matcher::Any)
+            .match_header("X-Veryfi-Request-Timestamp", Matcher::Any)
+            .with_body("{}")
+            .create();
+        client.get_documents();
+        mock.assert();
     }
 
     fn get_cargo_path() -> String {
