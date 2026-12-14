@@ -14,11 +14,50 @@ use utf8_decode::Decoder;
 /// Prefix of client-scoped API keys, which authenticate as `Authorization: Bearer <key>`.
 const BEARER_KEY_PREFIX: &str = "vrfk_";
 
-/// The only API version that accepts client-scoped (`vrfk_`) keys.
+/// The API version this SDK's routes accept client-scoped (`vrfk_`) keys on. Every `/api/v7/...`
+/// route rejects them.
 const BEARER_API_VERSION: &str = "v8";
 
-/// Error raised when a client-scoped key is used with an API version other than v8.
-const BEARER_API_VERSION_ERROR: &str = "Client-scoped (vrfk_) API keys only work with API v8";
+/// Routes this SDK calls that accept client-scoped (`vrfk_`) keys, as `"<METHOD> <path>"` with
+/// `{param}` placeholders and no trailing slash. A `vrfk_` request to any other route fails
+/// before it is sent.
+const BEARER_ROUTES: &[&str] = &[
+    "GET /api/v8/partner/documents",
+    "POST /api/v8/partner/documents",
+    "GET /api/v8/partner/documents/{document_id}",
+    "PUT /api/v8/partner/documents/{document_id}",
+    "DELETE /api/v8/partner/documents/{document_id}",
+];
+
+/// Whether `path` matches the route template `template`; a `{param}` segment matches any
+/// non-empty segment.
+fn route_matches(template: &str, path: &str) -> bool {
+    let template_segments: Vec<&str> = template.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    template_segments.len() == path_segments.len()
+        && template_segments
+            .iter()
+            .zip(path_segments.iter())
+            .all(|(expected, actual)| {
+                if expected.starts_with('{') && expected.ends_with('}') {
+                    !actual.is_empty()
+                } else {
+                    expected == actual
+                }
+            })
+}
+
+/// Whether `"<method> <path>"` is one of [`BEARER_ROUTES`].
+fn is_bearer_route(method: &str, path: &str) -> bool {
+    BEARER_ROUTES
+        .iter()
+        .any(|route| match route.split_once(' ') {
+            Some((route_method, template)) => {
+                route_method == method && route_matches(template, path)
+            }
+            None => false,
+        })
+}
 
 /// Veryfi Rust Client to call Veryfi API.
 pub struct Client {
@@ -52,15 +91,35 @@ impl Client {
         }
     }
 
-    /// Check that the api key can be used with the configured api version.
+    /// Check that the api key can call a route before the request is sent.
+    /// # Arguments
     ///
-    /// * `return` - An error message if a client-scoped (`vrfk_`) key is used with a version other than v8.
-    fn check_api_version(&self) -> Result<(), &'static str> {
-        if self.api_key.starts_with(BEARER_KEY_PREFIX) && self.api_version != BEARER_API_VERSION {
-            Err(BEARER_API_VERSION_ERROR)
-        } else {
-            Ok(())
+    /// * `http_verb` - The Http method.
+    /// * `endpoint_name` - Endpoint name such as "/documents/".
+    ///
+    /// * `return` - An error message if the key is client-scoped (`vrfk_`) and the route, at the
+    ///   configured api version, does not accept it. Legacy keys always pass.
+    fn check_bearer_route(&self, http_verb: &Method, endpoint_name: &str) -> Result<(), String> {
+        if !self.api_key.starts_with(BEARER_KEY_PREFIX) {
+            return Ok(());
         }
+        let method = http_verb.as_str();
+        let endpoint = endpoint_name.strip_suffix('/').unwrap_or(endpoint_name);
+        let path = format!("/api/{}/partner{}", self.api_version, endpoint);
+        if is_bearer_route(method, &path) {
+            return Ok(());
+        }
+        let v8_path = format!("/api/{}/partner{}", BEARER_API_VERSION, endpoint);
+        if self.api_version != BEARER_API_VERSION && is_bearer_route(method, &v8_path) {
+            return Err(format!(
+                "Client-scoped (vrfk_) API keys only work with API v8: {} {} is not available with API {}",
+                method, v8_path, self.api_version
+            ));
+        }
+        Err(format!(
+            "Client-scoped (vrfk_) API keys can't call {} {}; use a legacy API key for this route",
+            method, path
+        ))
     }
 
     fn get_url(&self) -> String {
@@ -106,15 +165,16 @@ impl Client {
     ///
     /// # Panics
     ///
-    /// Panics without sending anything if a client-scoped (`vrfk_`) key is used with an
-    /// api version other than v8.
+    /// Panics without sending anything if a client-scoped (`vrfk_`) key is used on a route that
+    /// does not accept it: any route not in `BEARER_ROUTES`, including every route on an api
+    /// version other than v8.
     fn request(
         &self,
         http_verb: reqwest::Method,
         endpoint_name: String,
         request_arguments: &Map<String, Value>,
     ) -> String {
-        if let Err(message) = self.check_api_version() {
+        if let Err(message) = self.check_bearer_route(&http_verb, &endpoint_name) {
             panic!("{}", message);
         }
         let time_stamp = SystemTime::now()
@@ -307,6 +367,7 @@ mod tests {
     use mockito::mock;
     use mockito::Matcher;
     use rand::{distributions::Alphanumeric, Rng};
+    use reqwest::Method;
     use serde_json::{from_str, json, Map, Value};
     use std::path::PathBuf;
 
@@ -612,23 +673,106 @@ mod tests {
     }
 
     #[test]
-    fn test_check_api_version() {
+    fn test_check_bearer_route_allows_every_sdk_route_on_v8() {
+        let client = client_with_version("", "vrfk_abc123", "v8");
+        for (method, endpoint) in [
+            (Method::GET, "/documents/"),
+            (Method::POST, "/documents/"),
+            (Method::GET, "/documents/123/"),
+            (Method::PUT, "/documents/123/"),
+            (Method::DELETE, "/documents/123/"),
+        ] {
+            assert_eq!(client.check_bearer_route(&method, endpoint), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_check_bearer_route_rejects_vrfk_on_other_versions() {
+        for version in ["v7", "v1", "v9"] {
+            let client = client_with_version("", "vrfk_abc123", version);
+            let error = client
+                .check_bearer_route(&Method::GET, "/documents/")
+                .unwrap_err();
+            assert!(
+                error.starts_with("Client-scoped (vrfk_) API keys only work with API v8"),
+                "{}",
+                error
+            );
+            assert!(error.contains(version), "{}", error);
+        }
+    }
+
+    #[test]
+    fn test_check_bearer_route_rejects_unlisted_routes() {
+        let client = client_with_version("", "vrfk_abc123", "v8");
         assert_eq!(
-            client_with_version("", "vrfk_abc123", "v7").check_api_version(),
-            Err("Client-scoped (vrfk_) API keys only work with API v8")
+            client.check_bearer_route(&Method::GET, "/tags/"),
+            Err("Client-scoped (vrfk_) API keys can't call GET /api/v8/partner/tags; use a legacy API key for this route".to_string())
         );
-        assert_eq!(
-            client_with_version("", "vrfk_abc123", "v8").check_api_version(),
-            Ok(())
+        assert!(client
+            .check_bearer_route(&Method::POST, "/documents/123/")
+            .is_err());
+        assert!(client
+            .check_bearer_route(&Method::GET, "/documents/123/ocr-counts/")
+            .is_err());
+        assert!(client
+            .check_bearer_route(&Method::GET, "/documents//")
+            .is_err());
+    }
+
+    #[test]
+    fn test_check_bearer_route_ignores_legacy_keys() {
+        for (api_key, version, endpoint) in [
+            (API_KEY, "v7", "/documents/"),
+            (API_KEY, "v8", "/tags/"),
+            ("xvrfk_abc123", "v7", "/documents/"),
+        ] {
+            let client = client_with_version(USERNAME, api_key, version);
+            assert_eq!(client.check_bearer_route(&Method::GET, endpoint), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_every_public_method_works_with_vrfk_on_v8() {
+        let file_path = &*format!("{}/resources/receipt.jpg", get_cargo_path());
+        let client = client_with_version("", "vrfk_abc123", "v8");
+        let get_mock = mock("GET", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .expect(2)
+            .create();
+        client.get_documents();
+        client.get_document("123".to_string());
+        get_mock.assert();
+        let post_mock = mock("POST", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .expect(2)
+            .create();
+        client.process_document(file_path, Vec::new(), true, Map::new());
+        client.process_document_url(
+            "https://cdn.example.com/receipt.jpg",
+            Vec::new(),
+            true,
+            0,
+            "",
+            1,
+            Vec::new(),
+            Map::new(),
         );
-        assert_eq!(
-            client_with_version(USERNAME, API_KEY, "v7").check_api_version(),
-            Ok(())
-        );
-        assert_eq!(
-            client_with_version(USERNAME, "xvrfk_abc123", "v7").check_api_version(),
-            Ok(())
-        );
+        post_mock.assert();
+        let put_mock = mock("PUT", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        client.update_document("123", Map::new());
+        put_mock.assert();
+        let delete_mock = mock("DELETE", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        client.delete_document("123");
+        delete_mock.assert();
     }
 
     #[test]

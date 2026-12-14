@@ -61,7 +61,8 @@ pub fn create_client(
 /// # Panics
 ///
 /// Requests made by the returned client panic, without sending anything, if `api_key` is a
-/// client-scoped (`vrfk_`) key and `api_version` is not `v8`.
+/// client-scoped (`vrfk_`) key and `api_version` is not `v8`, or if the route does not accept
+/// client-scoped keys.
 pub fn create_client_with_custom_api_version(
     client_id: String,
     client_secret: String,
