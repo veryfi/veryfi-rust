@@ -36,6 +36,8 @@ let client = create_client(
 );
 ```
 
+  Client-scoped keys only work with API v8 (the default). With any other version passed to `create_client_with_custom_api_version`, requests panic with "Client-scoped (vrfk_) API keys only work with API v8" before anything is sent.
+
 - **Standard (legacy) keys** are sent as `Authorization: apikey <username>:<key>` and require both `username` and `api_key` (as shown in the examples below).
 
 ### Rust API Client Library

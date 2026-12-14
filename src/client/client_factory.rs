@@ -54,9 +54,14 @@ pub fn create_client(
 /// * `client_secret` - Client secret provided by Veryfi.
 /// * `username` - Username provided by Veryfi. Pass an empty string for client-scoped (`vrfk_`) keys.
 /// * `api_key` - Api key provided by Veryfi. Keys starting with `vrfk_` are sent as `Authorization: Bearer <key>`.
-/// * `api_version` - Api version to use Veryfi.
+/// * `api_version` - Api version to use Veryfi. Client-scoped (`vrfk_`) keys only work with `v8`.
 ///
 /// * `return` - A veryfi::client::Client object to call Veryfi API.
+///
+/// # Panics
+///
+/// Requests made by the returned client panic, without sending anything, if `api_key` is a
+/// client-scoped (`vrfk_`) key and `api_version` is not `v8`.
 pub fn create_client_with_custom_api_version(
     client_id: String,
     client_secret: String,

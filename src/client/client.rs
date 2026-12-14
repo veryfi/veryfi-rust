@@ -14,6 +14,12 @@ use utf8_decode::Decoder;
 /// Prefix of client-scoped API keys, which authenticate as `Authorization: Bearer <key>`.
 const BEARER_KEY_PREFIX: &str = "vrfk_";
 
+/// The only API version that accepts client-scoped (`vrfk_`) keys.
+const BEARER_API_VERSION: &str = "v8";
+
+/// Error raised when a client-scoped key is used with an API version other than v8.
+const BEARER_API_VERSION_ERROR: &str = "Client-scoped (vrfk_) API keys only work with API v8";
+
 /// Veryfi Rust Client to call Veryfi API.
 pub struct Client {
     /// Client id provided by Veryfi.
@@ -27,7 +33,7 @@ pub struct Client {
     pub api_key: String,
     /// Base URL to Veryfi API.
     pub url: String,
-    /// Api Version
+    /// Api Version. Client-scoped (`vrfk_`) keys only work with `v8`.
     pub api_version: String,
     /// Api timeout to call Veryfi API by default 120.
     pub api_timeout: Duration,
@@ -43,6 +49,17 @@ impl Client {
             format!("Bearer {}", self.api_key)
         } else {
             format!("apikey {}:{}", self.username, self.api_key)
+        }
+    }
+
+    /// Check that the api key can be used with the configured api version.
+    ///
+    /// * `return` - An error message if a client-scoped (`vrfk_`) key is used with a version other than v8.
+    fn check_api_version(&self) -> Result<(), &'static str> {
+        if self.api_key.starts_with(BEARER_KEY_PREFIX) && self.api_version != BEARER_API_VERSION {
+            Err(BEARER_API_VERSION_ERROR)
+        } else {
+            Ok(())
         }
     }
 
@@ -86,12 +103,20 @@ impl Client {
     /// * `request_arguments` - Map object with payload params to send to Veryfi.
     ///
     /// * `return` - A String with the JSON response data.
+    ///
+    /// # Panics
+    ///
+    /// Panics without sending anything if a client-scoped (`vrfk_`) key is used with an
+    /// api version other than v8.
     fn request(
         &self,
         http_verb: reqwest::Method,
         endpoint_name: String,
         request_arguments: &Map<String, Value>,
     ) -> String {
+        if let Err(message) = self.check_api_version() {
+            panic!("{}", message);
+        }
         let time_stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -278,7 +303,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use crate::client::create_client;
+    use crate::client::{create_client, create_client_with_custom_api_version};
     use mockito::mock;
     use mockito::Matcher;
     use rand::{distributions::Alphanumeric, Rng};
@@ -574,6 +599,64 @@ mod tests {
             .create();
         client.get_documents();
         mock.assert();
+    }
+
+    fn client_with_version(username: &str, api_key: &str, version: &str) -> crate::client::Client {
+        create_client_with_custom_api_version(
+            CLIENT_ID.to_string(),
+            CLIENT_SECRET.to_string(),
+            username.to_string(),
+            api_key.to_string(),
+            version.to_string(),
+        )
+    }
+
+    #[test]
+    fn test_check_api_version() {
+        assert_eq!(
+            client_with_version("", "vrfk_abc123", "v7").check_api_version(),
+            Err("Client-scoped (vrfk_) API keys only work with API v8")
+        );
+        assert_eq!(
+            client_with_version("", "vrfk_abc123", "v8").check_api_version(),
+            Ok(())
+        );
+        assert_eq!(
+            client_with_version(USERNAME, API_KEY, "v7").check_api_version(),
+            Ok(())
+        );
+        assert_eq!(
+            client_with_version(USERNAME, "xvrfk_abc123", "v7").check_api_version(),
+            Ok(())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Client-scoped (vrfk_) API keys only work with API v8")]
+    fn test_bearer_key_with_v7_is_rejected() {
+        client_with_version("", "vrfk_abc123", "v7").get_documents();
+    }
+
+    #[test]
+    fn test_bearer_key_with_v8_works() {
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        let response = client_with_version("", "vrfk_abc123", "v8").get_documents();
+        mock.assert();
+        assert_eq!(response, "{}");
+    }
+
+    #[test]
+    fn test_legacy_key_with_v7_works() {
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "apikey username:api_key")
+            .with_body("{}")
+            .create();
+        let response = client_with_version(USERNAME, API_KEY, "v7").get_documents();
+        mock.assert();
+        assert_eq!(response, "{}");
     }
 
     fn get_cargo_path() -> String {
