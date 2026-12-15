@@ -11,25 +11,117 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use utf8_decode::Decoder;
 
+/// Prefix of client-scoped API keys, which authenticate as `Authorization: Bearer <key>`.
+const BEARER_KEY_PREFIX: &str = "vrfk_";
+
+/// The API version this SDK's routes accept client-scoped (`vrfk_`) keys on. Every `/api/v7/...`
+/// route rejects them.
+const BEARER_API_VERSION: &str = "v8";
+
+/// Routes this SDK calls that accept client-scoped (`vrfk_`) keys, as `"<METHOD> <path>"` with
+/// `{param}` placeholders and no trailing slash. A `vrfk_` request to any other route fails
+/// before it is sent.
+const BEARER_ROUTES: &[&str] = &[
+    "GET /api/v8/partner/documents",
+    "POST /api/v8/partner/documents",
+    "GET /api/v8/partner/documents/{document_id}",
+    "PUT /api/v8/partner/documents/{document_id}",
+    "DELETE /api/v8/partner/documents/{document_id}",
+];
+
+/// Whether `path` matches the route template `template`; a `{param}` segment matches any
+/// non-empty segment.
+fn route_matches(template: &str, path: &str) -> bool {
+    let template_segments: Vec<&str> = template.split('/').collect();
+    let path_segments: Vec<&str> = path.split('/').collect();
+    template_segments.len() == path_segments.len()
+        && template_segments
+            .iter()
+            .zip(path_segments.iter())
+            .all(|(expected, actual)| {
+                if expected.starts_with('{') && expected.ends_with('}') {
+                    !actual.is_empty()
+                } else {
+                    expected == actual
+                }
+            })
+}
+
+/// Whether `"<method> <path>"` is one of [`BEARER_ROUTES`].
+fn is_bearer_route(method: &str, path: &str) -> bool {
+    BEARER_ROUTES
+        .iter()
+        .any(|route| match route.split_once(' ') {
+            Some((route_method, template)) => {
+                route_method == method && route_matches(template, path)
+            }
+            None => false,
+        })
+}
+
 /// Veryfi Rust Client to call Veryfi API.
 pub struct Client {
     /// Client id provided by Veryfi.
     pub client_id: String,
     /// Client secret provided by Veryfi.
     pub client_secret: String,
-    /// Username provided by Veryfi
+    /// Username provided by Veryfi. Not needed for client-scoped (`vrfk_`) keys; leave it empty.
     pub username: String,
-    /// Api key provided by Veryfi.
+    /// Api key provided by Veryfi. A client-scoped key (starting with `vrfk_`) is sent as
+    /// `Authorization: Bearer <key>`; any other key is sent as `Authorization: apikey <username>:<key>`.
     pub api_key: String,
     /// Base URL to Veryfi API.
     pub url: String,
-    /// Api Version
+    /// Api Version. Client-scoped (`vrfk_`) keys only work with `v8`.
     pub api_version: String,
     /// Api timeout to call Veryfi API by default 120.
     pub api_timeout: Duration,
 }
 
 impl Client {
+    /// Build the `Authorization` header value for the configured api key.
+    ///
+    /// Client-scoped keys (starting with `vrfk_`) use `Bearer <key>` and need no username;
+    /// any other key uses the legacy `apikey <username>:<key>` format.
+    fn authorization_header(&self) -> String {
+        if self.api_key.starts_with(BEARER_KEY_PREFIX) {
+            format!("Bearer {}", self.api_key)
+        } else {
+            format!("apikey {}:{}", self.username, self.api_key)
+        }
+    }
+
+    /// Check that the api key can call a route before the request is sent.
+    /// # Arguments
+    ///
+    /// * `http_verb` - The Http method.
+    /// * `endpoint_name` - Endpoint name such as "/documents/".
+    ///
+    /// * `return` - An error message if the key is client-scoped (`vrfk_`) and the route, at the
+    ///   configured api version, does not accept it. Legacy keys always pass.
+    fn check_bearer_route(&self, http_verb: &Method, endpoint_name: &str) -> Result<(), String> {
+        if !self.api_key.starts_with(BEARER_KEY_PREFIX) {
+            return Ok(());
+        }
+        let method = http_verb.as_str();
+        let endpoint = endpoint_name.strip_suffix('/').unwrap_or(endpoint_name);
+        let path = format!("/api/{}/partner{}", self.api_version, endpoint);
+        if is_bearer_route(method, &path) {
+            return Ok(());
+        }
+        let v8_path = format!("/api/{}/partner{}", BEARER_API_VERSION, endpoint);
+        if self.api_version != BEARER_API_VERSION && is_bearer_route(method, &v8_path) {
+            return Err(format!(
+                "Client-scoped (vrfk_) API keys only work with API v8: {} {} is not available with API {}",
+                method, v8_path, self.api_version
+            ));
+        }
+        Err(format!(
+            "Client-scoped (vrfk_) API keys can't call {} {}; use a legacy API key for this route",
+            method, path
+        ))
+    }
+
     fn get_url(&self) -> String {
         #[cfg(not(test))]
         return format!("{}{}/partner", self.url, self.api_version);
@@ -70,12 +162,21 @@ impl Client {
     /// * `request_arguments` - Map object with payload params to send to Veryfi.
     ///
     /// * `return` - A String with the JSON response data.
+    ///
+    /// # Panics
+    ///
+    /// Panics without sending anything if a client-scoped (`vrfk_`) key is used on a route that
+    /// does not accept it: any route not in `BEARER_ROUTES`, including every route on an api
+    /// version other than v8.
     fn request(
         &self,
         http_verb: reqwest::Method,
         endpoint_name: String,
         request_arguments: &Map<String, Value>,
     ) -> String {
+        if let Err(message) = self.check_bearer_route(&http_verb, &endpoint_name) {
+            panic!("{}", message);
+        }
         let time_stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -84,14 +185,11 @@ impl Client {
         let api_url = format!("{}{}", self.get_url(), endpoint_name);
         let request = Session::new()
             .request(http_verb, api_url)
-            .header("User-Agent", "Rust Veryfi-Rust/1.1.0")
+            .header("User-Agent", "Rust Veryfi-Rust/1.2.0")
             .header("Accept", "application/json")
             .header("Content-Type", "application/json")
             .header("Client-Id", self.client_id.clone())
-            .header(
-                "Authorization",
-                format!("apikey {}:{}", self.username, self.api_key),
-            )
+            .header("Authorization", self.authorization_header())
             .header("X-Veryfi-Request-Timestamp", time_stamp.to_string())
             .header("X-Veryfi-Request-Signature", signature)
             .json(request_arguments)
@@ -265,10 +363,11 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    use crate::client::create_client;
+    use crate::client::{create_client, create_client_with_custom_api_version};
     use mockito::mock;
-    use rand::{distributions::Alphanumeric, Rng};
     use mockito::Matcher;
+    use rand::{distributions::Alphanumeric, Rng};
+    use reqwest::Method;
     use serde_json::{from_str, json, Map, Value};
     use std::path::PathBuf;
 
@@ -434,7 +533,10 @@ mod tests {
             .with_body("{}")
             .expect(0)
             .create();
-        let without_thinking = mock("POST", "/documents/").with_body("{}").expect(1).create();
+        let without_thinking = mock("POST", "/documents/")
+            .with_body("{}")
+            .expect(1)
+            .create();
         thinking_client().process_document(file_path, Vec::new(), true, Map::new());
         with_thinking.assert();
         without_thinking.assert();
@@ -496,6 +598,209 @@ mod tests {
         let status = json_response.get("status").unwrap();
         assert!(status.is_string());
         assert_eq!(status.as_str().unwrap(), "ok");
+    }
+
+    fn client_with_key(username: &str, api_key: &str) -> crate::client::Client {
+        create_client(
+            CLIENT_ID.to_string(),
+            CLIENT_SECRET.to_string(),
+            username.to_string(),
+            api_key.to_string(),
+        )
+    }
+
+    #[test]
+    fn test_authorization_header_legacy_key() {
+        let client = client_with_key(USERNAME, API_KEY);
+        assert_eq!(client.authorization_header(), "apikey username:api_key");
+    }
+
+    #[test]
+    fn test_authorization_header_client_scoped_key() {
+        let client = client_with_key("", "vrfk_abc123");
+        assert_eq!(client.authorization_header(), "Bearer vrfk_abc123");
+        let client = client_with_key(USERNAME, "vrfk_abc123");
+        assert_eq!(client.authorization_header(), "Bearer vrfk_abc123");
+    }
+
+    #[test]
+    fn test_authorization_header_prefix_must_be_at_start() {
+        let client = client_with_key(USERNAME, "xvrfk_abc123");
+        assert_eq!(
+            client.authorization_header(),
+            "apikey username:xvrfk_abc123"
+        );
+        let client = client_with_key(USERNAME, "VRFK_abc123");
+        assert_eq!(client.authorization_header(), "apikey username:VRFK_abc123");
+    }
+
+    #[test]
+    fn test_request_sends_bearer_header_with_client_id_and_signature() {
+        let client = client_with_key("", "vrfk_abc123");
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .match_header("Client-Id", CLIENT_ID)
+            .match_header("X-Veryfi-Request-Signature", Matcher::Any)
+            .match_header("X-Veryfi-Request-Timestamp", Matcher::Any)
+            .with_body("{}")
+            .create();
+        client.get_documents();
+        mock.assert();
+    }
+
+    #[test]
+    fn test_request_sends_legacy_header_with_client_id_and_signature() {
+        let client = client_with_key(USERNAME, API_KEY);
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "apikey username:api_key")
+            .match_header("Client-Id", CLIENT_ID)
+            .match_header("X-Veryfi-Request-Signature", Matcher::Any)
+            .match_header("X-Veryfi-Request-Timestamp", Matcher::Any)
+            .with_body("{}")
+            .create();
+        client.get_documents();
+        mock.assert();
+    }
+
+    fn client_with_version(username: &str, api_key: &str, version: &str) -> crate::client::Client {
+        create_client_with_custom_api_version(
+            CLIENT_ID.to_string(),
+            CLIENT_SECRET.to_string(),
+            username.to_string(),
+            api_key.to_string(),
+            version.to_string(),
+        )
+    }
+
+    #[test]
+    fn test_check_bearer_route_allows_every_sdk_route_on_v8() {
+        let client = client_with_version("", "vrfk_abc123", "v8");
+        for (method, endpoint) in [
+            (Method::GET, "/documents/"),
+            (Method::POST, "/documents/"),
+            (Method::GET, "/documents/123/"),
+            (Method::PUT, "/documents/123/"),
+            (Method::DELETE, "/documents/123/"),
+        ] {
+            assert_eq!(client.check_bearer_route(&method, endpoint), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_check_bearer_route_rejects_vrfk_on_other_versions() {
+        for version in ["v7", "v1", "v9"] {
+            let client = client_with_version("", "vrfk_abc123", version);
+            let error = client
+                .check_bearer_route(&Method::GET, "/documents/")
+                .unwrap_err();
+            assert!(
+                error.starts_with("Client-scoped (vrfk_) API keys only work with API v8"),
+                "{}",
+                error
+            );
+            assert!(error.contains(version), "{}", error);
+        }
+    }
+
+    #[test]
+    fn test_check_bearer_route_rejects_unlisted_routes() {
+        let client = client_with_version("", "vrfk_abc123", "v8");
+        assert_eq!(
+            client.check_bearer_route(&Method::GET, "/tags/"),
+            Err("Client-scoped (vrfk_) API keys can't call GET /api/v8/partner/tags; use a legacy API key for this route".to_string())
+        );
+        assert!(client
+            .check_bearer_route(&Method::POST, "/documents/123/")
+            .is_err());
+        assert!(client
+            .check_bearer_route(&Method::GET, "/documents/123/ocr-counts/")
+            .is_err());
+        assert!(client
+            .check_bearer_route(&Method::GET, "/documents//")
+            .is_err());
+    }
+
+    #[test]
+    fn test_check_bearer_route_ignores_legacy_keys() {
+        for (api_key, version, endpoint) in [
+            (API_KEY, "v7", "/documents/"),
+            (API_KEY, "v8", "/tags/"),
+            ("xvrfk_abc123", "v7", "/documents/"),
+        ] {
+            let client = client_with_version(USERNAME, api_key, version);
+            assert_eq!(client.check_bearer_route(&Method::GET, endpoint), Ok(()));
+        }
+    }
+
+    #[test]
+    fn test_every_public_method_works_with_vrfk_on_v8() {
+        let file_path = &*format!("{}/resources/receipt.jpg", get_cargo_path());
+        let client = client_with_version("", "vrfk_abc123", "v8");
+        let get_mock = mock("GET", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .expect(2)
+            .create();
+        client.get_documents();
+        client.get_document("123".to_string());
+        get_mock.assert();
+        let post_mock = mock("POST", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .expect(2)
+            .create();
+        client.process_document(file_path, Vec::new(), true, Map::new());
+        client.process_document_url(
+            "https://cdn.example.com/receipt.jpg",
+            Vec::new(),
+            true,
+            0,
+            "",
+            1,
+            Vec::new(),
+            Map::new(),
+        );
+        post_mock.assert();
+        let put_mock = mock("PUT", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        client.update_document("123", Map::new());
+        put_mock.assert();
+        let delete_mock = mock("DELETE", Matcher::Any)
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        client.delete_document("123");
+        delete_mock.assert();
+    }
+
+    #[test]
+    #[should_panic(expected = "Client-scoped (vrfk_) API keys only work with API v8")]
+    fn test_bearer_key_with_v7_is_rejected() {
+        client_with_version("", "vrfk_abc123", "v7").get_documents();
+    }
+
+    #[test]
+    fn test_bearer_key_with_v8_works() {
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "Bearer vrfk_abc123")
+            .with_body("{}")
+            .create();
+        let response = client_with_version("", "vrfk_abc123", "v8").get_documents();
+        mock.assert();
+        assert_eq!(response, "{}");
+    }
+
+    #[test]
+    fn test_legacy_key_with_v7_works() {
+        let mock = mock("GET", "/documents/")
+            .match_header("Authorization", "apikey username:api_key")
+            .with_body("{}")
+            .create();
+        let response = client_with_version(USERNAME, API_KEY, "v7").get_documents();
+        mock.assert();
+        assert_eq!(response, "{}");
     }
 
     fn get_cargo_path() -> String {

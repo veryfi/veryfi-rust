@@ -1,4 +1,4 @@
-https://docs.rs/veryfi/1.1.0/veryfi/
+https://docs.rs/veryfi/1.2.0/veryfi/
 
 <img src="https://user-images.githubusercontent.com/30125790/212157461-58bdc714-2f89-44c2-8e4d-d42bee74854e.png#gh-dark-mode-only" width="200">
 <img src="https://user-images.githubusercontent.com/30125790/212157486-bfd08c5d-9337-4b78-be6f-230dc63838ba.png#gh-light-mode-only" width="200">
@@ -11,13 +11,34 @@ https://docs.rs/veryfi/1.1.0/veryfi/
 ## Installation
 Add to your cargo.tml
 ```toml
-veryfi = "1.1.0"
+veryfi = "1.2.0"
 ```
 
 ## Getting Started
 
 ### Obtaining Client ID and user keys
 If you don't have an account with Veryfi, please go ahead and register here: [https://hub.veryfi.com/signup/api/](https://hub.veryfi.com/signup/api/)
+
+### Authentication
+
+The SDK supports two credential formats, auto-detected from the value you pass as `api_key`. The client ID is sent as the `CLIENT-ID` header and the client secret signs every request (`X-Veryfi-Request-Signature`) with either format.
+
+- **Client-scoped keys (recommended)** start with `vrfk_` and are sent as `Authorization: Bearer <key>`. They are not tied to a user, so you can pass an empty `username`:
+
+```rust
+use veryfi::client::create_client;
+
+let client = create_client(
+    "your_client_id".to_string(),
+    "your_client_secret".to_string(),
+    String::new(), // username not required
+    "vrfk_your_client_scoped_key".to_string(),
+);
+```
+
+  Client-scoped keys only work with API v8 (the default). With any other version passed to `create_client_with_custom_api_version`, requests panic with "Client-scoped (vrfk_) API keys only work with API v8" before anything is sent. Every method in this SDK works with a client-scoped key on v8; the SDK checks each request against its list of routes that accept these keys and panics before sending anything that isn't on it.
+
+- **Standard (legacy) keys** are sent as `Authorization: apikey <username>:<key>` and require both `username` and `api_key` (as shown in the examples below).
 
 ### Rust API Client Library
 The **Veryfi** library can be used to communicate with Veryfi API. All available functionality is described here DOC

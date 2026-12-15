@@ -6,8 +6,9 @@ use std::time::Duration;
 ///
 /// * `client_id` - Client id provided by Veryfi.
 /// * `client_secret` - Client secret provided by Veryfi.
-/// * `username` - Username provided by Veryfi.
-/// * `api_key` - Api key provided by Veryfi.
+/// * `username` - Username provided by Veryfi. Pass an empty string for client-scoped (`vrfk_`) keys.
+/// * `api_key` - Api key provided by Veryfi. Keys starting with `vrfk_` are client-scoped and sent
+///   as `Authorization: Bearer <key>`; other keys are sent as `Authorization: apikey <username>:<key>`.
 ///
 /// * `return` - A veryfi::client::Client object to call Veryfi API.
 ///
@@ -21,6 +22,14 @@ use std::time::Duration;
 /// let username = "your_username".to_string();
 /// let api_key = "your_api_key".to_string();
 /// let client = create_client(client_id, client_secret, username, api_key);
+///
+/// // Client-scoped key (recommended): no username needed.
+/// let client = create_client(
+///     "your_client_id".to_string(),
+///     "your_client_secret".to_string(),
+///     String::new(),
+///     "vrfk_your_client_scoped_key".to_string(),
+/// );
 /// ```
 pub fn create_client(
     client_id: String,
@@ -43,11 +52,17 @@ pub fn create_client(
 ///
 /// * `client_id` - Client id provided by Veryfi.
 /// * `client_secret` - Client secret provided by Veryfi.
-/// * `username` - Username provided by Veryfi.
-/// * `api_key` - Api key provided by Veryfi.
-/// * `api_version` - Api version to use Veryfi.
+/// * `username` - Username provided by Veryfi. Pass an empty string for client-scoped (`vrfk_`) keys.
+/// * `api_key` - Api key provided by Veryfi. Keys starting with `vrfk_` are sent as `Authorization: Bearer <key>`.
+/// * `api_version` - Api version to use Veryfi. Client-scoped (`vrfk_`) keys only work with `v8`.
 ///
 /// * `return` - A veryfi::client::Client object to call Veryfi API.
+///
+/// # Panics
+///
+/// Requests made by the returned client panic, without sending anything, if `api_key` is a
+/// client-scoped (`vrfk_`) key and `api_version` is not `v8`, or if the route does not accept
+/// client-scoped keys.
 pub fn create_client_with_custom_api_version(
     client_id: String,
     client_secret: String,
